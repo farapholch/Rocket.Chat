@@ -1,8 +1,8 @@
-import { Dependency, Tracker } from './tracker.ts';
+import { Tracker } from './tracker.ts';
 
-type EqualsFunc<T> = (oldValue: T, newValue: T) => boolean;
+type EqualsFunc<T = unknown> = (a: T, b: T) => boolean;
 
-const isEqual = (a: unknown, b: unknown): boolean => {
+const isEqual: EqualsFunc = (a, b) => {
 	if (a !== b) return false;
 	return a === null || (typeof a !== 'object' && typeof a !== 'function');
 };
@@ -12,11 +12,11 @@ export class ReactiveVar<T> {
 
 	readonly #equals: EqualsFunc<T>;
 
-	readonly #dep = new Dependency();
+	readonly #dep = new Tracker.Dependency();
 
-	constructor(initialValue: T, equalsFunc: EqualsFunc<T> = isEqual) {
+	constructor(initialValue: T, equals: EqualsFunc<T> = isEqual) {
 		this.#value = initialValue;
-		this.#equals = equalsFunc;
+		this.#equals = equals;
 	}
 
 	get(): T {

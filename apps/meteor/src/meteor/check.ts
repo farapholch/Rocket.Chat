@@ -54,46 +54,6 @@ const isPlainObject = (obj: unknown): obj is Record<string, unknown> => {
 	return typeof Ctor === 'function' && fnToString.call(Ctor) === ObjectFunctionString;
 };
 
-// --- Argument Checker ---
-
-class ArgumentChecker {
-	public args: unknown[];
-
-	public description: string;
-
-	constructor(args: unknown[], description: string) {
-		this.args = [...args];
-		this.args.reverse();
-		this.description = description;
-	}
-
-	checking(value: unknown): void {
-		if (this._checkingOneValue(value)) {
-			return;
-		}
-
-		if (Array.isArray(value) || isArguments(value)) {
-			Array.prototype.forEach.call(value, this._checkingOneValue.bind(this));
-		}
-	}
-
-	_checkingOneValue(value: unknown): boolean {
-		for (let i = 0; i < this.args.length; ++i) {
-			if (value === this.args[i] || (Number.isNaN(value) && Number.isNaN(this.args[i] as number))) {
-				this.args.splice(i, 1);
-				return true;
-			}
-		}
-		return false;
-	}
-
-	throwUnlessAllArgumentsHaveBeenChecked(): void {
-		if (this.args.length > 0) throw new Error(`Did not check() all arguments during ${this.description}`);
-	}
-}
-
-const currentArgumentChecker = new Meteor.EnvironmentVariable<ArgumentChecker>();
-
 // --- Error Formatting ---
 
 const formatError = (result: ValidationError) => {
@@ -425,11 +385,6 @@ const testSubtree = (
 // --- Public API ---
 
 export function check(value: unknown, pattern: Pattern, options: { throwAllErrors?: boolean } = { throwAllErrors: false }): void {
-	const argChecker = currentArgumentChecker.getOrNullIfOutsideFiber();
-	if (argChecker) {
-		argChecker.checking(value);
-	}
-
 	const result = testSubtree(value, pattern, options.throwAllErrors);
 
 	if (result) {
@@ -476,13 +431,6 @@ export const Match = {
 	Error: MatchError,
 	test(value: unknown, pattern: Pattern): boolean {
 		return !testSubtree(value, pattern);
-	},
-
-	_failIfArgumentsAreNotAllChecked(f: (...args: unknown[]) => unknown, context: unknown, args: unknown[], description: string): unknown {
-		const argChecker = new ArgumentChecker(args, description);
-		const result = currentArgumentChecker.withValue(argChecker, () => f.apply(context, args));
-		argChecker.throwUnlessAllArgumentsHaveBeenChecked();
-		return result;
 	},
 };
 
@@ -552,14 +500,4 @@ const _prependPath = (key: string | number, base: string): string => {
 	return keyStr + base;
 };
 
-const baseIsArguments = (item: unknown): item is IArguments =>
-	isObject(item) && Object.prototype.toString.call(item) === '[object Arguments]';
-
-const isArguments = baseIsArguments(
-	(function () {
-		// eslint-disable-next-line prefer-rest-params
-		return arguments;
-	})(),
-)
-	? baseIsArguments
-	: (value: unknown): value is IArguments => isObject(value) && hasOwn(value, 'callee') && isFunction(value.callee);
+const isArguments = (value: unknown): value is IArguments => isObject(value) && hasOwn(value, 'callee') && isFunction(value.callee);

@@ -11,6 +11,7 @@ declare global {
 		ROOT_URL_PATH_PREFIX: string;
 		ROOT_URL: string;
 		PUBLIC_SETTINGS?: Record<string, unknown>;
+		DDP_DEFAULT_CONNECTION_URL?: string;
 		accountsConfigCalled?: boolean;
 		meteorEnv: {
 			TEST_METADATA?: string;

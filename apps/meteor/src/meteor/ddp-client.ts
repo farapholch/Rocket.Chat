@@ -1162,15 +1162,15 @@ export class Connection {
 		this._userIdDeps = new Tracker.Dependency();
 
 		// Block auto-reload while we're waiting for method responses.
-		if (!options.reloadWithOutstanding) {
-			Reload._onMigrate((retry: any) => {
-				if (!this._readyToMigrate()) {
-					this._retryMigrate = retry;
-					return [false];
-				}
-				return [true];
-			});
-		}
+		// if (!options.reloadWithOutstanding) {
+		// 	Reload._onMigrate((retry: any) => {
+		// 		if (!this._readyToMigrate()) {
+		// 			this._retryMigrate = retry;
+		// 			return [false];
+		// 		}
+		// 		return [true];
+		// 	});
+		// }
 
 		this._streamHandlers = new ConnectionStreamHandlers(this);
 
@@ -2144,7 +2144,7 @@ export class Connection {
 // is used by the `spiderable` package, to keep track of whether all
 // data is ready.
 const allConnections: Map<string, Connection> = new Map();
-const _reconnectHook = new Hook<[connection: Connection]>({ bindEnvironment: false });
+const _reconnectHook = new Hook<[connection: Connection]>();
 // This is private but it's used in a few places. accounts-base uses
 // it to get the current user. Meteor.setTimeout and friends clear
 // it. We can probably find a better way to factor this.

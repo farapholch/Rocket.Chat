@@ -4,10 +4,6 @@ import { Meteor } from './meteor.ts';
 import { Reload } from './reload.ts';
 import { _constructUrl } from './url.ts';
 
-// -----------------------------------------------------------------------------
-// Types
-// -----------------------------------------------------------------------------
-
 type PopupDimensions = {
 	width?: number;
 	height?: number;
@@ -35,16 +31,8 @@ export type OAuthConfiguration = {
 	[key: string]: any;
 };
 
-// -----------------------------------------------------------------------------
-// Module Scope Variables
-// -----------------------------------------------------------------------------
-
 const credentialSecrets: Record<string, string> = {};
 const STORAGE_TOKEN_PREFIX = 'Meteor.oauth.credentialSecret-';
-
-// -----------------------------------------------------------------------------
-// Helpers
-// -----------------------------------------------------------------------------
 
 const openCenteredPopup = (url: string, width: number, height: number): Window | null => {
 	const screenX = typeof window.screenX !== 'undefined' ? window.screenX : window.screenLeft;
@@ -70,10 +58,6 @@ const openCenteredPopup = (url: string, width: number, height: number): Window |
 
 	return newwindow;
 };
-
-// -----------------------------------------------------------------------------
-// OAuth Implementation
-// -----------------------------------------------------------------------------
 
 export const OAuth = {
 	_storageTokenPrefix: STORAGE_TOKEN_PREFIX,
@@ -182,7 +166,7 @@ export const OAuth = {
 			credentialSecret = sessionStorage.getItem(key);
 			sessionStorage.removeItem(key);
 		} catch (e) {
-			Meteor._debug('error retrieving credentialSecret', e);
+			console.debug('error retrieving credentialSecret', e);
 		}
 
 		return {

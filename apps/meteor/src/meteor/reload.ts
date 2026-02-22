@@ -30,16 +30,9 @@
 // developer to know whether a hot code push is happening. This is
 // useful for apps using `window.onbeforeunload`. See
 // https://github.com/meteor/meteor/pull/657
-import { Meteor } from './meteor.ts';
-import type { UnknownFunction } from './utils/isFunction.ts';
-
-const reloadSettings = Meteor?.settings?.public?.packages?.reload || {};
 
 function debug(message: string, context?: any) {
-	if (!reloadSettings.debug) {
-		return;
-	}
-	console.log(`[reload] ${message}`, JSON.stringify(context));
+	console.debug(`[reload] ${message}`, JSON.stringify(context));
 }
 
 const KEY_NAME = 'Meteor_Reload';
@@ -95,11 +88,11 @@ let oldParsed: any = {};
 try {
 	oldParsed = JSON.parse(oldJson);
 	if (typeof oldParsed !== 'object') {
-		Meteor._debug('Got bad data on reload. Ignoring.');
+		console.debug('Got bad data on reload. Ignoring.');
 		oldParsed = {};
 	}
 } catch (err) {
-	Meteor._debug('Got invalid JSON on reload. Ignoring.');
+	console.debug('Got invalid JSON on reload. Ignoring.');
 }
 
 if (oldParsed.reload && typeof oldParsed.data === 'object') {
@@ -109,35 +102,15 @@ if (oldParsed.reload && typeof oldParsed.data === 'object') {
 
 let providers: any[] = [];
 
-// //////// External API //////////
-
-// Packages that support migration should register themselves by calling
-// this function. When it's time to migrate, callback will be called
-// with one argument, the "retry function," and an optional 'option'
-// argument (containing a key 'immediateMigration'). If the package
-// is ready to migrate, it should return [true, data], where data is
-// its migration data, an arbitrary JSON value (or [true] if it has
-// no migration data this time). If the package needs more time
-// before it is ready to migrate, it should return false. Then, once
-// it is ready to migrating again, it should call the retry
-// function. The retry function will return immediately, but will
-// schedule the migration to be retried, meaning that every package
-// will be polled once again for its migration data. If they are all
-// ready this time, then the migration will happen. name must be set if there
-// is migration data. If 'immediateMigration' is set in the options
-// argument, then it doesn't matter whether the package is ready to
-// migrate or not; the reload will happen immediately without waiting
-// (used for OAuth redirect login).
-//
-export function _onMigrate(...args: [string, UnknownFunction] | [UnknownFunction]) {
+export function _onMigrate(...args: [string, (...args: any[]) => any] | [(...args: any[]) => any]) {
 	let name: string | undefined;
-	let callback: UnknownFunction | undefined;
+	let callback: ((...args: any[]) => any) | undefined;
 
 	if (args.length === 1) {
-		callback = args[0] as UnknownFunction;
+		callback = args[0];
 	} else if (args.length === 2) {
-		name = args[0] as string;
-		callback = args[1] as UnknownFunction;
+		name = args[0];
+		callback = args[1];
 	}
 
 	debug('_onMigrate', { name });
@@ -160,7 +133,7 @@ export function _migrationData(name: string) {
 }
 
 // Options are the same as for `Reload._migrate`.
-const pollProviders = function (tryReload: UnknownFunction | null, options: any) {
+const pollProviders = function (tryReload: ((...args: any[]) => any) | null, options: any) {
 	debug('pollProviders', { options });
 	tryReload =
 		tryReload ||
@@ -203,7 +176,7 @@ const pollProviders = function (tryReload: UnknownFunction | null, options: any)
 // Options are:
 //  - immediateMigration: true if the page will be reloaded immediately
 //    regardless of whether packages report that they are ready or not.
-export function _migrate(tryReload: UnknownFunction | null, options: any) {
+export function _migrate(tryReload: ((...args: any[]) => any) | null, options: any) {
 	debug('_migrate', { options });
 	// Make sure each package is ready to go, and collect their
 	// migration data
@@ -220,7 +193,7 @@ export function _migrate(tryReload: UnknownFunction | null, options: any) {
 			reload: true,
 		});
 	} catch (err) {
-		Meteor._debug("Couldn't serialize data for migration", migrationData);
+		console.debug("Couldn't serialize data for migration", migrationData);
 		throw err;
 	}
 
@@ -229,10 +202,10 @@ export function _migrate(tryReload: UnknownFunction | null, options: any) {
 			safeSessionStorage.setItem(KEY_NAME, json);
 		} catch (err) {
 			// We should have already checked this, but just log - don't throw
-			Meteor._debug("Couldn't save data for migration to sessionStorage", err);
+			console.debug("Couldn't save data for migration to sessionStorage", err);
 		}
 	} else {
-		Meteor._debug('Browser does not support sessionStorage. Not saving migration state.');
+		console.debug('Browser does not support sessionStorage. Not saving migration state.');
 	}
 
 	return true;

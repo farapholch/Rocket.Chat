@@ -87,7 +87,7 @@ export function setupMutationMethods(collection, name, options) {
 
 export function validateCollectionName(name) {
 	if (!name && name !== null) {
-		Meteor._debug(
+		console.debug(
 			'Warning: creating anonymous collection. It will not be ' +
 				'saved or synchronized over the network. (Pass null for ' +
 				'the collection name to turn off this warning.)',

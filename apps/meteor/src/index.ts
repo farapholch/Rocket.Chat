@@ -1,3 +1,3 @@
 import './setup.ts';
 
-await import('../client/main.ts');
+import '../client/main.ts';

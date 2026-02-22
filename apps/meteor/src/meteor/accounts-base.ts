@@ -179,20 +179,11 @@ export class AccountsClient {
 		this.users = this._initializeCollection(options || {});
 
 		// Callback exceptions are printed with console.debug and ignored.
-		this._onLoginHook = new Hook({
-			bindEnvironment: false,
-			debugPrintExceptions: 'onLogin callback',
-		});
+		this._onLoginHook = new Hook();
 
-		this._onLoginFailureHook = new Hook({
-			bindEnvironment: false,
-			debugPrintExceptions: 'onLoginFailure callback',
-		});
+		this._onLoginFailureHook = new Hook();
 
-		this._onLogoutHook = new Hook({
-			bindEnvironment: false,
-			debugPrintExceptions: 'onLogout callback',
-		});
+		this._onLogoutHook = new Hook();
 
 		// --- Initialization Logic from AccountsClient ---
 

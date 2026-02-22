@@ -1,12 +1,12 @@
 import { Meteor } from './meteor.ts';
 import { Retry } from './retry.ts';
-import { Dependency } from './tracker.ts';
+import { Tracker } from './tracker.ts';
 
 const forcedReconnectError = new Error('forced reconnect');
 
 export type ClientStreamOptions = {
 	bufferedWritesInterval?: number;
-	bufferedWrritesMaxAge?: number;
+	bufferedWritesMaxAge?: number;
 	heartbeatInterval: number;
 	heartbeatTimeout: number;
 	retry?: boolean;
@@ -26,41 +26,35 @@ type StreamStatus = {
 type StreamEvents = {
 	message: (data: string) => void;
 	reset: () => void;
-	disconnect: () => void;
+	disconnect: (error?: unknown) => void;
 };
 
-type EventCallbacks = {
-	[K in keyof StreamEvents]?: Array<StreamEvents[K]>;
-};
+export class ClientStream {
+	readonly #options: ClientStreamOptions;
 
-class ClientStream {
-	// Properties merged from StreamClientCommon
-	currentStatus: StreamStatus;
+	readonly #statusListeners = new Tracker.Dependency();
 
-	statusListeners: Dependency;
+	readonly #retry = new Retry();
 
-	CONNECT_TIMEOUT: number;
+	readonly #callbacks: { [K in keyof StreamEvents]: Set<StreamEvents[K]> } = {
+		message: new Set(),
+		reset: new Set(),
+		disconnect: new Set(),
+	};
 
-	_retry: Retry;
+	#status: StreamStatus = { status: 'connecting', connected: false, retryCount: 0 };
 
-	connectionTimer: ReturnType<typeof setTimeout> | null;
+	#socket?: WebSocket | null;
 
-	_forcedToDisconnect: boolean;
+	#connectionTimer?: number;
 
-	eventCallbacks: EventCallbacks;
+	#heartbeatTimer?: number;
 
-	options: ClientStreamOptions;
+	#forcedToDisconnect = false;
 
-	// Properties from ClientStream
 	rawUrl: string;
 
-	socket: WebSocket | null;
-
-	heartbeatTimer: ReturnType<typeof setTimeout> | null;
-
-	lastError: unknown;
-
-	HEARTBEAT_TIMEOUT: number;
+	#lastError: unknown = null;
 
 	constructor(
 		url: string,
@@ -68,328 +62,240 @@ class ClientStream {
 			connectTimeoutMs = 10000,
 			retry = true,
 			heartbeatInterval = 10000,
-			heartbeatTimeout = 100 * 1000,
-			...options
+			heartbeatTimeout = 100000,
+			...rest
 		}: Partial<ClientStreamOptions> = {},
 	) {
-		// Initialization logic merged from _initCommon
-		this.options = { retry, connectTimeoutMs, heartbeatInterval, heartbeatTimeout, ...options };
-		this.CONNECT_TIMEOUT = connectTimeoutMs;
-		this.HEARTBEAT_TIMEOUT = heartbeatTimeout;
-
 		this.rawUrl = url;
-		this.socket = null;
-		this.lastError = null;
-		this.connectionTimer = null;
-		this.heartbeatTimer = null;
-		this._forcedToDisconnect = false;
+		this.#options = { retry, connectTimeoutMs, heartbeatInterval, heartbeatTimeout, ...rest } as ClientStreamOptions;
 
-		this.eventCallbacks = Object.create(null);
-		this.currentStatus = { status: 'connecting', connected: false, retryCount: 0 };
-		this.statusListeners = new Dependency();
-		this._retry = new Retry();
-
-		// Bind event handlers once to ensure add/removeEventListener works correctly
-		this._onOpen = this._onOpen.bind(this);
-		this._onMessage = this._onMessage.bind(this);
-		this._onError = this._onError.bind(this);
-		this._lostConnection = this._lostConnection.bind(this);
-		this._online = this._online.bind(this);
-
-		window.addEventListener('online', this._online, false);
-		this._launchConnection();
+		window.addEventListener('online', this.#online);
+		this.#launchConnection();
 	}
 
-	// -------------------------------------------------------------------------
-	// Public API
-	// -------------------------------------------------------------------------
-
-	on<K extends keyof StreamEvents>(name: K, callback: StreamEvents[K]) {
-		if (name !== 'message' && name !== 'reset' && name !== 'disconnect') {
-			throw new Error(`unknown event type: ${name}`);
-		}
-		if (!this.eventCallbacks[name]) this.eventCallbacks[name] = [];
-		this.eventCallbacks[name].push(callback);
+	on<K extends keyof StreamEvents>(name: K, callback: StreamEvents[K]): void {
+		if (!this.#callbacks[name]) throw new Error(`unknown event type: ${name}`);
+		this.#callbacks[name].add(callback);
 	}
 
-	status() {
-		if (this.statusListeners) {
-			this.statusListeners.depend();
-		}
-		return this.currentStatus;
+	status(): StreamStatus {
+		this.#statusListeners.depend();
+		return this.#status;
 	}
 
-	reconnect(options?: { url?: string; _force?: boolean }) {
-		if (options?.url) {
-			this._changeUrl(options.url);
-		}
+	reconnect(options?: { url?: string; _force?: boolean }): void {
+		if (options?.url) this.rawUrl = options.url;
 
-		if (this.currentStatus.connected) {
-			if (options?._force || options?.url) {
-				this._lostConnection(forcedReconnectError);
-			}
+		if (this.#status.connected) {
+			if (options?._force || options?.url) this._lostConnection(forcedReconnectError);
 			return;
 		}
 
-		if (this.currentStatus.status === 'connecting') {
-			this._lostConnection();
-		}
+		if (this.#status.status === 'connecting') this._lostConnection();
 
-		this._retry.clear();
-		this.currentStatus.retryCount -= 1;
-		this._retryNow();
+		this.#retry.clear();
+		this.#status.retryCount -= 1;
+		this.#retryNow();
 	}
 
-	disconnect(options: { _permanent?: boolean; _error?: unknown } = {}) {
-		if (this._forcedToDisconnect) return;
+	disconnect(options: { _permanent?: boolean; _error?: unknown } = {}): void {
+		if (this.#forcedToDisconnect) return;
+		if (options._permanent) this.#forcedToDisconnect = true;
 
-		if (options._permanent) {
-			this._forcedToDisconnect = true;
-		}
+		this.#cleanup();
+		this.#retry.clear();
 
-		this._cleanup();
-		this._retry.clear();
-
-		this.currentStatus = {
+		this.#status = {
 			status: options._permanent ? 'failed' : 'offline',
 			connected: false,
 			retryCount: 0,
+			...(options._permanent && options._error ? { reason: options._error } : {}),
 		};
 
-		if (options._permanent && options._error) {
-			this.currentStatus.reason = options._error;
-		}
-
-		this._statusChanged();
+		this.#statusChanged();
 	}
 
-	send(data: string | ArrayBufferLike | Blob | ArrayBufferView<ArrayBufferLike>) {
-		if (this.currentStatus.connected) {
-			this.socket?.send(data);
-		}
+	send(data: string | ArrayBufferLike | Blob | ArrayBufferView<ArrayBufferLike>): void {
+		if (this.#status.connected) this.#socket?.send(data);
 	}
 
-	// -------------------------------------------------------------------------
-	// Internal Logic
-	// -------------------------------------------------------------------------
+	// --- Internal Logic ---
 
-	protected forEachCallback<K extends keyof StreamEvents>(name: K, cb: (callback: StreamEvents[K]) => void) {
-		if (!this.eventCallbacks[name]?.length) {
-			return;
-		}
-		for (const callback of this.eventCallbacks[name]) {
-			cb(callback);
+	#trigger<K extends keyof StreamEvents>(name: K, ...args: Parameters<StreamEvents[K]>): void {
+		for (const callback of this.#callbacks[name]) {
+			(callback as any)(...args);
 		}
 	}
 
-	private _statusChanged() {
-		if (this.statusListeners) {
-			this.statusListeners.changed();
-		}
+	#statusChanged(): void {
+		this.#statusListeners.changed();
 	}
 
-	private _changeUrl(url: string) {
-		this.rawUrl = url;
-	}
-
-	private _launchConnection() {
-		this._cleanup();
+	#launchConnection(): void {
+		this.#cleanup();
 
 		try {
-			this.socket = new WebSocket(toWebsocketUrl(this.rawUrl));
+			this.#socket = new WebSocket(toWebsocketUrl(this.rawUrl));
+			this.#socket.addEventListener('open', this.#onOpen);
+			this.#socket.addEventListener('message', this.#onMessage);
+			this.#socket.addEventListener('close', this._lostConnection);
+			this.#socket.addEventListener('error', this.#onError);
 
-			this.socket.addEventListener('open', this._onOpen);
-			this.socket.addEventListener('message', this._onMessage);
-			this.socket.addEventListener('close', this._lostConnection);
-			this.socket.addEventListener('error', this._onError);
-
-			if (this.connectionTimer) clearTimeout(this.connectionTimer);
-
-			this.connectionTimer = setTimeout(() => {
+			if (this.#connectionTimer) clearTimeout(this.#connectionTimer);
+			this.#connectionTimer = window.setTimeout(() => {
 				this._lostConnection(new Error('DDP connection timed out'));
-			}, this.CONNECT_TIMEOUT);
+			}, this.#options.connectTimeoutMs);
 		} catch (e) {
-			// Handle malformed URLs or other immediate instantiation errors
-			this._onError(e);
+			this.#onError(e);
 		}
 	}
 
-	private _connected() {
-		if (this.connectionTimer) {
-			clearTimeout(this.connectionTimer);
-			this.connectionTimer = null;
+	#connected(): void {
+		if (this.#connectionTimer) {
+			clearTimeout(this.#connectionTimer);
+			this.#connectionTimer = undefined;
 		}
 
-		if (this.currentStatus.connected) {
-			return;
+		if (this.#status.connected) return;
+
+		this.#status = { ...this.#status, status: 'connected', connected: true, retryCount: 0 };
+		this.#statusChanged();
+		this.#trigger('reset');
+	}
+
+	#cleanup(maybeError?: unknown): void {
+		this.#clearTimers();
+
+		if (this.#socket) {
+			this.#socket.removeEventListener('open', this.#onOpen);
+			this.#socket.removeEventListener('message', this.#onMessage);
+			this.#socket.removeEventListener('close', this._lostConnection);
+			this.#socket.removeEventListener('error', this.#onError);
+			this.#socket.close();
+			this.#socket = null;
 		}
 
-		this.currentStatus.status = 'connected';
-		this.currentStatus.connected = true;
-		this.currentStatus.retryCount = 0;
-		this._statusChanged();
-
-		this.forEachCallback('reset', (callback: () => void) => {
-			callback();
-		});
+		this.#trigger('disconnect', maybeError);
 	}
 
-	private _cleanup(maybeError?: unknown) {
-		this._clearConnectionAndHeartbeatTimers();
-
-		if (this.socket) {
-			this.socket.removeEventListener('open', this._onOpen);
-			this.socket.removeEventListener('message', this._onMessage);
-			this.socket.removeEventListener('close', this._lostConnection);
-			this.socket.removeEventListener('error', this._onError);
-			this.socket.close();
-			this.socket = null;
-		}
-
-		this.forEachCallback('disconnect', (callback: (arg0: any) => void) => {
-			callback(maybeError);
-		});
-	}
-
-	public _lostConnection(maybeError?: unknown) {
-		// In the original code, `_lostConnection` was bound to the 'close' event.
-		// If it's a CloseEvent, we don't treat it as an error object for the callback.
-		const errorToPass = maybeError instanceof Event ? undefined : maybeError;
-
-		this._cleanup(errorToPass);
-		this._retryLater(errorToPass);
-	}
-
-	private _online() {
-		if (this.currentStatus.status !== 'offline') this.reconnect();
-	}
-
-	private _retryLater(maybeError?: unknown) {
+	#retryLater(maybeError?: unknown): void {
 		let timeout = 0;
 
-		if (this.options.retry || maybeError === forcedReconnectError) {
-			timeout = this._retry.retryLater(this.currentStatus.retryCount, this._retryNow.bind(this));
-			this.currentStatus.status = 'waiting';
-			this.currentStatus.retryTime = new Date().getTime() + timeout;
+		if (this.#options.retry || maybeError === forcedReconnectError) {
+			timeout = this.#retry.retryLater(this.#status.retryCount, this.#retryNow);
+			this.#status.status = 'waiting';
+			this.#status.retryTime = Date.now() + timeout;
 		} else {
-			this.currentStatus.status = 'failed';
-			delete this.currentStatus.retryTime;
+			this.#status.status = 'failed';
+			delete this.#status.retryTime;
 		}
 
-		this.currentStatus.connected = false;
-		this._statusChanged();
+		this.#status.connected = false;
+		this.#statusChanged();
 	}
 
-	private _retryNow() {
-		if (this._forcedToDisconnect) return;
+	// Arrow functions automatically bind lexical 'this', eliminating constructor boilerplate
+	#retryNow = (): void => {
+		if (this.#forcedToDisconnect) return;
 
-		this.currentStatus.retryCount += 1;
-		this.currentStatus.status = 'connecting';
-		this.currentStatus.connected = false;
-		delete this.currentStatus.retryTime;
-		this._statusChanged();
-		this._launchConnection();
+		this.#status.retryCount += 1;
+		this.#status.status = 'connecting';
+		this.#status.connected = false;
+		delete this.#status.retryTime;
+
+		this.#statusChanged();
+		this.#launchConnection();
+	};
+
+	#clearTimers(): void {
+		if (this.#connectionTimer) clearTimeout(this.#connectionTimer);
+		if (this.#heartbeatTimer) clearTimeout(this.#heartbeatTimer);
+		this.#connectionTimer = undefined;
+		this.#heartbeatTimer = undefined;
 	}
 
-	private _clearConnectionAndHeartbeatTimers() {
-		if (this.connectionTimer) {
-			clearTimeout(this.connectionTimer);
-			this.connectionTimer = null;
-		}
-		if (this.heartbeatTimer) {
-			clearTimeout(this.heartbeatTimer);
-			this.heartbeatTimer = null;
-		}
-	}
+	#online = (): void => {
+		if (this.#status.status !== 'offline') this.reconnect();
+	};
 
-	private _heartbeat_timeout() {
+	#heartbeatTimeout = (): void => {
 		console.log('Connection timeout. No sockjs heartbeat received.');
 		this._lostConnection(new Error('Heartbeat timed out'));
+	};
+
+	#heartbeatReceived(): void {
+		if (this.#forcedToDisconnect) return;
+		if (this.#heartbeatTimer) clearTimeout(this.#heartbeatTimer);
+
+		this.#heartbeatTimer = window.setTimeout(this.#heartbeatTimeout, this.#options.heartbeatTimeout);
 	}
 
-	private _heartbeat_received() {
-		if (this._forcedToDisconnect) return;
-		if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+	// --- Event Handlers ---
 
-		this.heartbeatTimer = setTimeout(this._heartbeat_timeout.bind(this), this.HEARTBEAT_TIMEOUT);
-	}
+	#onOpen = (): void => {
+		this.#lastError = null;
+		this.#connected();
+	};
 
-	// -------------------------------------------------------------------------
-	// Event Handlers
-	// -------------------------------------------------------------------------
+	#onMessage = (event: MessageEvent): void => {
+		this.#lastError = null;
+		this.#heartbeatReceived();
 
-	private _onOpen() {
-		this.lastError = null;
-		this._connected();
-	}
-
-	private _onMessage(event: MessageEvent) {
-		this.lastError = null;
-		this._heartbeat_received();
-
-		if (this.currentStatus.connected) {
-			this.forEachCallback('message', (callback) => {
-				callback(event.data);
-			});
+		if (this.#status.connected) {
+			this.#trigger('message', event.data);
 		}
-	}
+	};
 
-	private _onError(error: unknown) {
-		const { lastError } = this;
-		this.lastError = error;
-		if (lastError) return;
+	#onError = (error: unknown): void => {
+		if (this.#lastError) return;
+		this.#lastError = error;
 		console.error('stream error', error, new Date().toDateString());
-	}
+	};
+
+	_lostConnection = (eventOrError?: unknown): void => {
+		const errorToPass = eventOrError instanceof Event ? undefined : eventOrError;
+		this.#cleanup(errorToPass);
+		this.#retryLater(errorToPass);
+	};
 }
 
-// -----------------------------------------------------------------------------
-// Helpers
-// -----------------------------------------------------------------------------
+// --- Helpers ---
 
-function translateUrl(url: string, newSchemeBase: string, subPath: string) {
-	if (!newSchemeBase) {
-		newSchemeBase = 'http';
-	}
-
+function translateUrl(url: string, newSchemeBase = 'http', subPath: string): string {
 	if (subPath !== 'sockjs' && url.startsWith('/')) {
-		url = Meteor.absoluteUrl(url.substr(1));
+		url = Meteor.absoluteUrl(url.substring(1));
 	}
 
 	const ddpUrlMatch = url.match(/^ddp(i?)\+sockjs:\/\//);
 	const httpUrlMatch = url.match(/^http(s?):\/\//);
-	let newScheme;
+	let newScheme = newSchemeBase;
 
 	if (ddpUrlMatch) {
-		const urlAfterDDP = url.substr(ddpUrlMatch[0].length);
 		newScheme = ddpUrlMatch[1] === 'i' ? newSchemeBase : `${newSchemeBase}s`;
+		const urlAfterDDP = url.substring(ddpUrlMatch[0].length);
 
 		const slashPos = urlAfterDDP.indexOf('/');
-		let host = slashPos === -1 ? urlAfterDDP : urlAfterDDP.substr(0, slashPos);
-		const rest = slashPos === -1 ? '' : urlAfterDDP.substr(slashPos);
+		let host = slashPos === -1 ? urlAfterDDP : urlAfterDDP.substring(0, slashPos);
+		const rest = slashPos === -1 ? '' : urlAfterDDP.substring(slashPos);
 
 		host = host.replace(/\*/g, () => `${Math.floor(Math.random() * 10)}`);
-
 		return `${newScheme}://${host}${rest}`;
 	}
 
 	if (httpUrlMatch) {
 		newScheme = !httpUrlMatch[1] ? newSchemeBase : `${newSchemeBase}s`;
-		const urlAfterHttp = url.substr(httpUrlMatch[0].length);
+		const urlAfterHttp = url.substring(httpUrlMatch[0].length);
 		url = `${newScheme}://${urlAfterHttp}`;
 	}
 
-	if (url.indexOf('://') === -1 && !url.startsWith('/')) {
+	if (!url.includes('://') && !url.startsWith('/')) {
 		url = `${newSchemeBase}://${url}`;
 	}
 
 	url = Meteor._relativeToSiteRootUrl(url);
-
-	if (url.endsWith('/')) return url + subPath;
-	return `${url}/${subPath}`;
+	return url.endsWith('/') ? url + subPath : `${url}/${subPath}`;
 }
 
-function toWebsocketUrl(url: string) {
+function toWebsocketUrl(url: string): string {
 	return translateUrl(url, 'ws', 'websocket');
 }
-
-export { ClientStream };

@@ -1,60 +1,67 @@
 import { Random } from './random.ts';
 
+export type RetryOptions = {
+	baseTimeout?: number;
+	exponent?: number;
+	maxTimeout?: number;
+	minTimeout?: number;
+	minCount?: number;
+	fuzz?: number;
+};
+
 export class Retry {
-	baseTimeout: number;
+	readonly #baseTimeout: number;
 
-	exponent: number;
+	readonly #exponent: number;
 
-	maxTimeout: number;
+	readonly #maxTimeout: number;
 
-	minTimeout: number;
+	readonly #minTimeout: number;
 
-	minCount: number;
+	readonly #minCount: number;
 
-	fuzz: number;
+	readonly #fuzz: number;
 
-	retryTimer: ReturnType<typeof setTimeout> | null;
+	#retryTimer?: number;
 
 	constructor({
 		baseTimeout = 1000,
 		exponent = 2.2,
-		// The default is high-ish to ensure a server can recover from a
-		// failure caused by load.
+		// The default is high-ish to ensure a server can recover from a load failure
 		maxTimeout = 5 * 60 * 1000,
 		minTimeout = 10,
 		minCount = 2,
 		fuzz = 0.5,
-	} = {}) {
-		this.baseTimeout = baseTimeout;
-		this.exponent = exponent;
-		this.maxTimeout = maxTimeout;
-		this.minTimeout = minTimeout;
-		this.minCount = minCount;
-		this.fuzz = fuzz;
-		this.retryTimer = null;
+	}: RetryOptions = {}) {
+		this.#baseTimeout = baseTimeout;
+		this.#exponent = exponent;
+		this.#maxTimeout = maxTimeout;
+		this.#minTimeout = minTimeout;
+		this.#minCount = minCount;
+		this.#fuzz = fuzz;
 	}
 
-	clear() {
-		if (this.retryTimer) {
-			clearTimeout(this.retryTimer);
-		}
-		this.retryTimer = null;
+	clear(): void {
+		if (this.#retryTimer) window.clearTimeout(this.#retryTimer);
+		this.#retryTimer = undefined;
 	}
 
-	_timeout(count: number) {
-		if (count < this.minCount) {
-			return this.minTimeout;
-		}
-
-		return (
-			Math.min(this.maxTimeout, this.baseTimeout * Math.pow(this.exponent, count)) * (Random.fraction() * this.fuzz + (1 - this.fuzz / 2))
-		);
-	}
-
-	retryLater(count: number, fn: () => void) {
-		const timeout = this._timeout(count);
-		if (this.retryTimer) clearTimeout(this.retryTimer);
-		this.retryTimer = setTimeout(fn, timeout);
+	retryLater(count: number, fn: () => void): number {
+		const timeout = this.#timeout(count);
+		this.clear(); // Reusing the clear method to stay DRY
+		this.#retryTimer = window.setTimeout(fn, timeout);
 		return timeout;
+	}
+
+	#timeout(count: number): number {
+		if (count < this.#minCount) return this.#minTimeout;
+
+		// Calculate the exponential backoff using the modern ** operator
+		const rawTimeout = Math.min(this.#maxTimeout, this.#baseTimeout * this.#exponent ** count);
+
+		// Apply the random jitter (fuzz) to prevent thundering herd problems
+		const jitter = Random.fraction() * this.#fuzz + (1 - this.#fuzz / 2);
+
+		return rawTimeout * jitter;
 	}
 }

@@ -1,159 +1,74 @@
 import { EJSON } from './ejson.ts';
 import { ObjectID } from './mongo-id.ts';
-import { Tracker, Dependency } from './tracker.ts';
+import { Tracker } from './tracker.ts';
 
-type DictValue = any;
+export class ReactiveDict<DictValue = any> {
+	public name?: string;
 
-export class ReactiveDict {
-	// Static properties for migration support
-	static _dictsToMigrate: Record<string, ReactiveDict> = {};
+	readonly #map = new Map<string, DictValue>();
 
-	private name: string | undefined;
+	readonly #allDep = new Tracker.Dependency();
 
-	// Store RAW values.
-	// Optimization: Removes the need to JSON.parse() on every .get()
-	private _map: Map<string, DictValue>;
+	readonly #keyDeps = new Map<string, Tracker.Dependency>();
 
-	// Lazy dependencies
-	private _allDep: Dependency;
+	readonly #keyValueDeps = new Map<string, Map<string, Tracker.Dependency>>();
 
-	private _keyDeps: Map<string, Dependency>;
-
-	// Specific value deps for .equals() optimization
-	private _keyValueDeps: Map<string, Map<string, Dependency>>;
-
-	constructor(dictName?: string | object, dictData?: object) {
-		this._map = new Map();
-		this._keyDeps = new Map();
-		this._keyValueDeps = new Map();
-		this._allDep = new Dependency();
-
+	constructor(dictNameOrData?: string | Record<string, any>, dictData?: Record<string, any>) {
 		let initialData: Record<string, any> = {};
 
-		if (dictName) {
-			if (typeof dictName === 'string') {
-				this.name = dictName;
-
-				// Register for future migrations
-				ReactiveDict._registerDictForMigrate(dictName, this);
-
-				// Check for existing data from a Hot Code Push
-				const migratedData = ReactiveDict._loadMigratedDict(dictName);
-
-				if (migratedData) {
-					// MIGRATION HANDLER:
-					// The old version stored data as EJSON strings.
-					// We parse them immediately so we can run on raw values internally.
-					for (const key of Object.keys(migratedData)) {
-						try {
-							const val = migratedData[key];
-							// Handle edge case where data might already be parsed or is 'undefined' string
-							const parsed = val === 'undefined' ? undefined : EJSON.parse(val);
-							this._map.set(key, parsed);
-						} catch (e) {
-							console.error(`ReactiveDict: Failed to migrate key "${key}"`, e);
-						}
-					}
-					// We are done with initialization if we migrated
-					return;
-				}
-				initialData = (dictData || {}) as Record<string, any>;
-			} else if (typeof dictName === 'object') {
-				// Back-compat: dictName is actually initialData
-				initialData = dictName as Record<string, any>;
-			} else {
-				throw new Error(`Invalid ReactiveDict argument: ${dictName}`);
-			}
-		} else if (typeof dictData === 'object') {
-			initialData = dictData as Record<string, any>;
+		if (typeof dictNameOrData === 'string') {
+			this.name = dictNameOrData;
+			initialData = dictData || {};
+		} else if (typeof dictNameOrData === 'object' && dictNameOrData !== null) {
+			initialData = dictNameOrData;
 		}
 
-		// Batch load initial data (no reactivity needed during construction)
-		if (initialData) {
-			for (const key of Object.keys(initialData)) {
-				this._map.set(key, initialData[key]);
-			}
+		// Batch load initial data
+		for (const [key, val] of Object.entries(initialData)) {
+			this.#map.set(key, val);
 		}
 	}
 
-	/**
-	 * Set a value for a key.
-	 * Accepts: set(key, value) OR set({ key: value })
-	 */
-	set(keyOrObject: string | object, value?: any): void {
-		if (typeof keyOrObject === 'object' && value === undefined) {
-			this._setObject(keyOrObject);
+	set(keyOrObject: string | Record<string, any>, value?: any): void {
+		if (typeof keyOrObject === 'object') {
+			for (const [k, v] of Object.entries(keyOrObject)) this.set(k, v);
 			return;
 		}
 
-		const key = keyOrObject as string;
-		const oldValue = this._map.get(key);
+		const key = keyOrObject;
+		const oldValue = this.#map.get(key);
 
-		// OPTIMIZATION:
-		// Use EJSON.equals on the raw values.
-		// This avoids the expensive EJSON.stringify(newValue) if the values are logically same.
-		if (this._map.has(key) && EJSON.equals(oldValue, value)) {
-			return;
-		}
+		if (this.#map.has(key) && EJSON.equals(oldValue, value)) return;
 
-		this._map.set(key, value);
+		this.#map.set(key, value);
+		this.#allDep.changed();
+		this.#keyDeps.get(key)?.changed();
 
-		// Notify global listeners
-		this._allDep.changed();
-
-		// Notify key listeners
-		this._keyDeps.get(key)?.changed();
-
-		// Notify specific value listeners (.equals optimization)
-		// We only incur the cost of stringification if there are listeners for this specific key
-		const valDeps = this._keyValueDeps.get(key);
+		const valDeps = this.#keyValueDeps.get(key);
 		if (valDeps) {
-			// Invalidate the OLD value's dependency
-			if (oldValue !== undefined) {
-				const oldStr = EJSON.stringify(oldValue);
-				valDeps.get(oldStr)?.changed();
-			} else {
-				valDeps.get('undefined')?.changed();
-			}
-
-			// Invalidate the NEW value's dependency
-			if (value !== undefined) {
-				const newStr = EJSON.stringify(value);
-				valDeps.get(newStr)?.changed();
-			} else {
-				valDeps.get('undefined')?.changed();
-			}
+			valDeps.get(oldValue !== undefined ? EJSON.stringify(oldValue) : 'undefined')?.changed();
+			valDeps.get(value !== undefined ? EJSON.stringify(value) : 'undefined')?.changed();
 		}
 	}
 
-	setDefault(keyOrObject: string | object, value?: any): void {
-		if (typeof keyOrObject === 'object' && value === undefined) {
-			const obj = keyOrObject as Record<string, any>;
-			for (const key of Object.keys(obj)) {
-				this.setDefault(key, obj[key]);
-			}
+	setDefault(keyOrObject: string | Record<string, any>, value?: any): void {
+		if (typeof keyOrObject === 'object') {
+			for (const [k, v] of Object.entries(keyOrObject)) this.setDefault(k, v);
 			return;
 		}
 
-		const key = keyOrObject as string;
-		if (!this._map.has(key)) {
-			this.set(key, value);
+		if (!this.#map.has(keyOrObject)) {
+			this.set(keyOrObject, value);
 		}
 	}
 
 	get(key: string): any {
-		this._ensureKeyDep(key).depend();
-
-		const val = this._map.get(key);
-
-		// Return a clone to ensure immutability of internal state
-		// EJSON.clone is generally faster than parse(stringify(val))
+		this.#ensureKeyDep(key).depend();
+		const val = this.#map.get(key);
 		return val === undefined ? undefined : EJSON.clone(val);
 	}
 
 	equals(key: string, value: string | number | boolean | null | undefined | Date | ObjectID): boolean {
-		// Validation logic preserved from original
-
 		if (
 			typeof value !== 'string' &&
 			typeof value !== 'number' &&
@@ -169,81 +84,59 @@ export class ReactiveDict {
 		if (Tracker.active) {
 			const serializedValue = value === undefined ? 'undefined' : EJSON.stringify(value);
 
-			// Ensure nested Map structure exists
-			let valDeps = this._keyValueDeps.get(key);
-			if (!valDeps) {
-				valDeps = new Map();
-				this._keyValueDeps.set(key, valDeps);
-			}
+			let valDeps = this.#keyValueDeps.get(key);
+			if (!valDeps) this.#keyValueDeps.set(key, (valDeps = new Map()));
 
-			// Ensure Dependency exists
 			let dep = valDeps.get(serializedValue);
-			if (!dep) {
-				dep = new Tracker.Dependency();
-				valDeps.set(serializedValue, dep);
-			}
+			if (!dep) valDeps.set(serializedValue, (dep = new Tracker.Dependency()));
 
-			const isNew = dep.depend();
-			if (isNew) {
+			if (dep.depend()) {
 				Tracker.onInvalidate(() => {
-					// Memory cleanup: remove dependency if it has no watchers
 					if (!dep.hasDependents()) {
 						valDeps.delete(serializedValue);
-						if (valDeps.size === 0) {
-							this._keyValueDeps.delete(key);
-						}
+						if (valDeps.size === 0) this.#keyValueDeps.delete(key);
 					}
 				});
 			}
 		}
 
-		const currentValue = this._map.get(key);
-		return EJSON.equals(currentValue, value);
+		return EJSON.equals(this.#map.get(key), value);
 	}
 
 	all(): Record<string, any> {
-		this._allDep.depend();
-		const ret: Record<string, any> = {};
-		for (const [key, val] of this._map.entries()) {
-			ret[key] = EJSON.clone(val);
-		}
-		return ret;
+		this.#allDep.depend();
+		// Creates a new plain object from the map, cloning all values
+		return Object.fromEntries(Array.from(this.#map.entries()).map(([k, v]) => [k, EJSON.clone(v)]));
 	}
 
 	clear(): void {
-		const oldKeys = Array.from(this._map.keys());
-		this._map.clear();
-
-		this._allDep.changed();
+		const oldKeys = Array.from(this.#map.keys());
+		this.#map.clear();
+		this.#allDep.changed();
 
 		for (const key of oldKeys) {
-			this._keyDeps.get(key)?.changed();
+			this.#keyDeps.get(key)?.changed();
 
-			// Invalidate all specific value watchers for these keys
-			const valDeps = this._keyValueDeps.get(key);
+			const valDeps = this.#keyValueDeps.get(key);
 			if (valDeps) {
-				for (const dep of valDeps.values()) {
-					dep.changed();
-				}
-				valDeps.clear(); // Safe to clear since we deleted the key
+				for (const dep of valDeps.values()) dep.changed();
+				valDeps.clear();
 			}
 		}
 	}
 
 	delete(key: string): boolean {
-		if (!this._map.has(key)) return false;
+		if (!this.#map.has(key)) return false;
 
-		const oldValue = this._map.get(key);
-		this._map.delete(key);
+		const oldValue = this.#map.get(key);
+		this.#map.delete(key);
 
-		this._allDep.changed();
-		this._keyDeps.get(key)?.changed();
+		this.#allDep.changed();
+		this.#keyDeps.get(key)?.changed();
 
-		const valDeps = this._keyValueDeps.get(key);
+		const valDeps = this.#keyValueDeps.get(key);
 		if (valDeps) {
-			if (oldValue !== undefined) {
-				valDeps.get(EJSON.stringify(oldValue))?.changed();
-			}
+			valDeps.get(oldValue !== undefined ? EJSON.stringify(oldValue) : 'undefined')?.changed();
 			valDeps.get('undefined')?.changed();
 		}
 
@@ -252,46 +145,11 @@ export class ReactiveDict {
 
 	destroy(): void {
 		this.clear();
-		if (this.name && ReactiveDict._dictsToMigrate[this.name]) {
-			delete ReactiveDict._dictsToMigrate[this.name];
-		}
 	}
 
-	// Helper to handle object setter
-	private _setObject(object: Record<string, any>) {
-		for (const key of Object.keys(object)) {
-			this.set(key, object[key]);
-		}
-	}
-
-	// Helper to ensure key dependency exists
-	private _ensureKeyDep(key: string): Dependency {
-		let dep = this._keyDeps.get(key);
-		if (!dep) {
-			dep = new Tracker.Dependency();
-			this._keyDeps.set(key, dep);
-		}
+	#ensureKeyDep(key: string): Tracker.Dependency {
+		let dep = this.#keyDeps.get(key);
+		if (!dep) this.#keyDeps.set(key, (dep = new Tracker.Dependency()));
 		return dep;
-	}
-
-	// COMPATIBILITY:
-	// This method is called by the hot-code-push system.
-	// We export the data as EJSON strings to maintain compatibility with
-	// the old constructor format (and ensuring simple JSON serialization of the whole dict).
-	_getMigrationData(): Record<string, string> {
-		const migrationData: Record<string, string> = {};
-		for (const [key, value] of this._map.entries()) {
-			migrationData[key] = value === undefined ? 'undefined' : EJSON.stringify(value);
-		}
-		return migrationData;
-	}
-
-	// Static helpers mock (assumed to exist in the environment/file)
-	static _registerDictForMigrate(dictName: string, dict: ReactiveDict) {
-		ReactiveDict._dictsToMigrate[dictName] = dict;
-	}
-
-	static _loadMigratedDict(_dictName: string) {
-		return null;
 	}
 }

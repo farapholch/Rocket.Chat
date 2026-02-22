@@ -1,3 +1,4 @@
+import * as rcmongodbadapter from '@rocket.chat/mongo-adapter';
 import { DiffSequence } from './diff-sequence';
 import { EJSON } from './ejson';
 import { GeoJSON } from './geojson-utils';
@@ -23,7 +24,7 @@ function getAsyncMethodName(method) {
 	return `${method.replace('_', '')}Async`;
 }
 
-const ASYNC_CURSOR_METHODS = ['count', 'fetch', 'forEach', 'map'];
+const ASYNC_CURSOR_METHODS = ['count', 'fetch', 'forEach', 'map'] as const;
 
 // --------------------------------------------------------------------------
 // observe_handle.js
@@ -156,21 +157,7 @@ const _isModificationMod = (mod) => {
 	return isModify;
 };
 
-const _createUpsertDocument = (selector, modifier) => {
-	const selectorDocument = populateDocumentWithQueryFields(selector);
-	const isModify = _isModificationMod(modifier);
-	const newDoc = {};
-	if (selectorDocument._id) {
-		newDoc._id = selectorDocument._id;
-		delete selectorDocument._id;
-	}
-	_modify(newDoc, { $set: selectorDocument });
-	_modify(newDoc, modifier, { isInsert: true });
-	if (isModify) return newDoc;
-	const replacement = Object.assign({}, modifier);
-	if (newDoc._id) replacement._id = newDoc._id;
-	return replacement;
-};
+const _createUpsertDocument = rcmongodbadapter.createUpsertDocument;
 
 const _findInOrderedResults = (query, doc) => {
 	if (!query.ordered) throw new Error("Can't call _findInOrderedResults on unordered query");
@@ -906,7 +893,7 @@ class LocalCollection {
 		return this.find({}, options).countAsync();
 	}
 
-	find(selector, options) {
+	find(selector, options): Cursor {
 		if (arguments.length === 0) selector = {};
 		return new Cursor(this, selector, options);
 	}

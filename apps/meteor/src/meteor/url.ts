@@ -54,9 +54,6 @@ const _encodeParams = (params: any, prefix?: string): string => {
  * @param params - An object of parameters to be encoded and appended
  */
 export const _constructUrl = (url: string, query: string | null, params?: Record<string, any>): string => {
-	// Split URL into [base, existingQuery]
-	// This is safer than the regex logic for preserving potential fragments (#hash) if they existed,
-	// though the original regex ignored hashes.
 	const [baseUrl, existingQueryString] = url.split('?', 2);
 
 	let finalQuery = query !== null ? query : existingQueryString || '';

@@ -1,13 +1,8 @@
-// eslint-disable-next-line spaced-comment
-/// <reference types="vite/client" />
-
 import { Accounts } from './meteor/accounts-base.ts';
 import { registerService, serviceNames, unregisterService } from './meteor/accounts-oauth.ts';
 import { loginWithPassword, _hashPassword } from './meteor/accounts-password.ts';
 import { Meteor } from './meteor/meteor.ts';
 import { e2e } from '../client/lib/e2ee/rocketchat.e2e.ts';
-
-import './meteor/service-configuration.ts';
 
 import '../app/theme/client/main.css';
 

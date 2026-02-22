@@ -1,7 +1,7 @@
 import { Base64 } from './base64.ts';
 import { hasOwn } from './utils/hasOwn.ts';
 
-// Types
+// --- Types ---
 type EJSONOptions = {
 	canonical?: boolean;
 	indent?: boolean | number | string;
@@ -44,646 +44,272 @@ export type EJSONable = {
 	[key: string]: EJSONableProperty;
 };
 
+// --- Custom Types Registry ---
 class CustomTypesMap extends Map<string, (jsonValue: any) => any> {
 	override get(name: string): (jsonValue: any) => any {
 		const factory = super.get(name);
-
-		if (!factory) {
-			throw new Error(`Custom EJSON type ${name} is not defined`);
-		}
-
+		if (!factory) throw new Error(`Custom EJSON type ${name} is not defined`);
 		return factory;
 	}
 }
 
 const customTypes = new CustomTypesMap();
 
+// --- Utility Guards ---
 const isFunction = (fn: unknown): fn is (...args: unknown[]) => unknown => typeof fn === 'function';
-const isObject = (fn: any): fn is Record<string, any> => typeof fn === 'object' && fn !== null;
-
-const keysOf = (obj: any) => Object.keys(obj);
-const lengthOf = (obj: any) => Object.keys(obj).length;
-
-const convertMapToObject = (map: Map<any, any>) =>
-	Array.from(map).reduce(
-		(acc, [key, value]) => {
-			acc[key] = value;
-			return acc;
-		},
-		{} as Record<string, any>,
-	);
-
-const isArguments = (obj: any) => obj != null && hasOwn(obj, 'callee');
+const isObject = (obj: any): obj is Record<string, any> => typeof obj === 'object' && obj !== null;
+const isBinary = (obj: unknown): obj is Uint8Array => obj instanceof Uint8Array;
 const isInfOrNaN = (obj: any) => Number.isNaN(obj) || obj === Infinity || obj === -Infinity;
 
-const checkError = {
-	maxStack: (msgError: string) => new RegExp('Maximum call stack size exceeded', 'g').test(msgError),
-};
-
+// --- Error Handling Wrapper ---
 const handleError = <T extends (...args: any[]) => any>(fn: T) =>
 	function (this: any, ...args: Parameters<T>): ReturnType<T> {
 		try {
 			return fn.apply(this, args);
 		} catch (error: any) {
-			const isMaxStack = checkError.maxStack(error.message);
-
-			if (isMaxStack) {
+			if (error.message.includes('Maximum call stack size exceeded')) {
 				throw new Error('Converting circular structure to JSON');
 			}
-
 			throw error;
 		}
 	};
 
-function quote(string: string) {
-	return JSON.stringify(string);
-}
-
+// --- Canonical Stringifier ---
 const str = (key: string, holder: any, singleIndent: string | false, outerIndent: string, canonical: boolean): string => {
 	const value = holder[key];
 
-	switch (typeof value) {
-		case 'string':
-			return quote(value);
+	if (typeof value === 'string') return JSON.stringify(value);
+	if (typeof value === 'number') return isFinite(value) ? String(value) : 'null';
+	if (typeof value === 'boolean') return String(value);
+	if (!isObject(value)) return 'null';
 
-		case 'number':
-			return isFinite(value) ? String(value) : 'null';
+	const innerIndent = outerIndent + singleIndent;
 
-		case 'boolean':
-			return String(value);
-
-		case 'object': {
-			if (!value) {
-				return 'null';
-			}
-
-			const innerIndent = outerIndent + singleIndent;
-			const partial: string[] = [];
-			let v: string | undefined;
-
-			if (Array.isArray(value) || hasOwn(value, 'callee')) {
-				const { length } = value;
-
-				for (let i = 0; i < length; i += 1) {
-					partial[i] = str(String(i), value, singleIndent, innerIndent, canonical) || 'null';
-				}
-
-				if (partial.length === 0) {
-					v = '[]';
-				} else if (innerIndent) {
-					v = `[\n${innerIndent}${partial.join(`,\n${innerIndent}`)}\n${outerIndent}]`;
-				} else {
-					v = `[${partial.join(',')}]`;
-				}
-
-				return v;
-			}
-
-			let keys = Object.keys(value);
-
-			if (canonical) {
-				keys = keys.sort();
-			}
-
-			keys.forEach((k) => {
-				v = str(k, value, singleIndent, innerIndent, canonical);
-
-				if (v) {
-					partial.push(quote(k) + (innerIndent ? ': ' : ':') + v);
-				}
-			});
-
-			if (partial.length === 0) {
-				v = '{}';
-			} else if (innerIndent) {
-				v = `{\n${innerIndent}${partial.join(`,\n${innerIndent}`)}\n${outerIndent}}`;
-			} else {
-				v = `{${partial.join(',')}}`;
-			}
-
-			return v;
-		}
-		default:
-			return 'null';
+	if (Array.isArray(value) || hasOwn(value, 'callee')) {
+		const partial = Array.from(value as ArrayLike<any>).map(
+			(_, i) => str(String(i), value, singleIndent, innerIndent, canonical) || 'null',
+		);
+		if (partial.length === 0) return '[]';
+		if (innerIndent) return `[\n${innerIndent}${partial.join(`,\n${innerIndent}`)}\n${outerIndent}]`;
+		return `[${partial.join(',')}]`;
 	}
+
+	const keys = Object.keys(value);
+	if (canonical) keys.sort();
+
+	const partial = keys
+		.map((k) => {
+			const v = str(k, value, singleIndent, innerIndent, canonical);
+			if (!v) return '';
+			const colon = innerIndent ? ': ' : ':';
+			return `${JSON.stringify(k)}${colon}${v}`;
+		})
+		.filter(Boolean);
+
+	if (partial.length === 0) return '{}';
+	if (innerIndent) return `{\n${innerIndent}${partial.join(`,\n${innerIndent}`)}\n${outerIndent}}`;
+	return `{${partial.join(',')}}`;
 };
 
 const canonicalStringify = (value: any, options: EJSONOptions): string => {
-	const allOptions = { indent: '', canonical: false, ...options };
+	let indent = options.indent || '';
+	if (indent === true) indent = '  ';
+	else if (typeof indent === 'number') indent = ' '.repeat(indent);
 
-	if (allOptions.indent === true) {
-		allOptions.indent = '  ';
-	} else if (typeof allOptions.indent === 'number') {
-		let newIndent = '';
-		for (let i = 0; i < allOptions.indent; i++) {
-			newIndent += ' ';
-		}
-		allOptions.indent = newIndent;
-	}
-
-	return str('', { '': value }, allOptions.indent, '', allOptions.canonical);
+	return str('', { '': value }, indent, '', !!options.canonical);
 };
 
-// Forward declarations
-function toJSONValue(item: any): any {
-	const changed = toJSONValueHelper(item);
-
-	if (changed !== undefined) {
-		return changed;
-	}
-
-	let newItem = item;
-
-	if (isObject(item)) {
-		newItem = EJSON.clone(item);
-		adjustTypesToJSONValue(newItem);
-	}
-
-	return newItem;
-}
-
-function fromJSONValue(item: any): any {
-	let changed = fromJSONValueHelper(item);
-
-	if (changed === item && isObject(item)) {
-		changed = EJSON.clone(item);
-		adjustTypesFromJSONValue(changed);
-	}
-
-	return changed;
-}
-
-function _isCustomType(obj: any): boolean {
-	return obj && isFunction(obj.toJSONValue) && isFunction(obj.typeName) && customTypes.has(obj.typeName());
-}
+// --- EJSON Conversion Logic ---
+const _isCustomType = (obj: any): boolean =>
+	obj && isFunction(obj.toJSONValue) && isFunction(obj.typeName) && customTypes.has(obj.typeName());
 
 const builtinConverters: IEJSONConverter[] = [
 	{
-		matchJSONValue(obj) {
-			return hasOwn(obj, '$date') && lengthOf(obj) === 1;
-		},
-
-		matchObject(obj) {
-			return obj instanceof Date;
-		},
-
-		toJSONValue(obj) {
-			return { $date: obj.getTime() };
-		},
-
-		fromJSONValue(obj) {
-			return new Date(obj.$date);
-		},
+		// Date
+		matchJSONValue: (obj) => hasOwn(obj, '$date') && Object.keys(obj).length === 1,
+		matchObject: (obj) => obj instanceof Date,
+		toJSONValue: (obj) => ({ $date: obj.getTime() }),
+		fromJSONValue: (obj) => new Date(obj.$date),
 	},
-
 	{
-		matchJSONValue(obj) {
-			return hasOwn(obj, '$regexp') && hasOwn(obj, '$flags') && lengthOf(obj) === 2;
-		},
-
-		matchObject(obj) {
-			return obj instanceof RegExp;
-		},
-
-		toJSONValue(regexp) {
-			return { $regexp: regexp.source, $flags: regexp.flags };
-		},
-
-		fromJSONValue(obj) {
-			return new RegExp(
+		// RegExp
+		matchJSONValue: (obj) => hasOwn(obj, '$regexp') && hasOwn(obj, '$flags') && Object.keys(obj).length === 2,
+		matchObject: (obj) => obj instanceof RegExp,
+		toJSONValue: (obj) => ({ $regexp: obj.source, $flags: obj.flags }),
+		fromJSONValue: (obj) =>
+			new RegExp(
 				obj.$regexp,
 				obj.$flags
 					.slice(0, 50)
 					.replace(/[^gimuy]/g, '')
 					.replace(/(.)(?=.*\1)/g, ''),
-			);
-		},
+			),
 	},
-
 	{
-		matchJSONValue(obj) {
-			return hasOwn(obj, '$InfNaN') && lengthOf(obj) === 1;
-		},
+		// Infinity/NaN
+		matchJSONValue: (obj) => hasOwn(obj, '$InfNaN') && Object.keys(obj).length === 1,
 		matchObject: isInfOrNaN,
-		toJSONValue(obj) {
-			let sign;
-
+		toJSONValue: (obj) => {
+			// Fixed nested ternary here
+			let sign = -1;
 			if (Number.isNaN(obj)) {
 				sign = 0;
 			} else if (obj === Infinity) {
 				sign = 1;
-			} else {
-				sign = -1;
 			}
-
 			return { $InfNaN: sign };
 		},
-
-		fromJSONValue(obj) {
-			return obj.$InfNaN / 0;
-		},
+		fromJSONValue: (obj) => obj.$InfNaN / 0,
 	},
-
 	{
-		matchJSONValue(obj) {
-			return hasOwn(obj, '$binary') && lengthOf(obj) === 1;
-		},
-
-		matchObject(obj) {
-			return (typeof Uint8Array !== 'undefined' && obj instanceof Uint8Array) || (obj && hasOwn(obj, '$Uint8ArrayPolyfill'));
-		},
-
-		toJSONValue(obj) {
-			return { $binary: Base64.encode(obj) };
-		},
-
-		fromJSONValue(obj) {
-			return Base64.decode(obj.$binary);
-		},
+		// Binary
+		matchJSONValue: (obj) => hasOwn(obj, '$binary') && Object.keys(obj).length === 1,
+		matchObject: (obj) => isBinary(obj) || (obj && hasOwn(obj, '$Uint8ArrayPolyfill')),
+		toJSONValue: (obj) => ({ $binary: Base64.encode(obj) }),
+		fromJSONValue: (obj) => Base64.decode(obj.$binary),
 	},
-
 	{
-		matchJSONValue(obj) {
-			return hasOwn(obj, '$escape') && lengthOf(obj) === 1;
-		},
-
-		matchObject(obj) {
-			let match = false;
-
-			if (obj) {
-				const keyCount = lengthOf(obj);
-
-				if (keyCount === 1 || keyCount === 2) {
-					match = builtinConverters.some((converter) => converter.matchJSONValue(obj));
-				}
-			}
-
-			return match;
-		},
-
-		toJSONValue(obj) {
-			const newObj: Record<string, any> = {};
-
-			keysOf(obj).forEach((key) => {
-				newObj[key] = toJSONValue(obj[key]);
-			});
-
-			return { $escape: newObj };
-		},
-
-		fromJSONValue(obj) {
-			const newObj: Record<string, any> = {};
-
-			keysOf(obj.$escape).forEach((key) => {
-				newObj[key] = fromJSONValue(obj.$escape[key]);
-			});
-
-			return newObj;
-		},
+		// Escape
+		matchJSONValue: (obj) => hasOwn(obj, '$escape') && Object.keys(obj).length === 1,
+		matchObject: (obj) => isObject(obj) && [1, 2].includes(Object.keys(obj).length) && builtinConverters.some((c) => c.matchJSONValue(obj)),
+		toJSONValue: (obj) => ({ $escape: Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, toJSONValue(v)])) }),
+		fromJSONValue: (obj) => Object.fromEntries(Object.entries(obj.$escape).map(([k, v]) => [k, fromJSONValue(v)])),
 	},
-
 	{
-		matchJSONValue(obj) {
-			return hasOwn(obj, '$type') && hasOwn(obj, '$value') && lengthOf(obj) === 2;
-		},
-
-		matchObject(obj) {
-			return _isCustomType(obj);
-		},
-
-		toJSONValue(obj) {
-			const jsonValue = obj.toJSONValue();
-
-			return { $type: obj.typeName(), $value: jsonValue };
-		},
-
-		fromJSONValue(obj: { $type: string; $value: any }) {
-			const typeName = obj.$type;
-
-			if (!customTypes.has(typeName)) {
-				throw new Error(`Custom EJSON type ${typeName} is not defined`);
-			}
-
-			const converter = customTypes.get(typeName);
-			return converter(obj.$value);
-		},
+		// Custom Types
+		matchJSONValue: (obj) => hasOwn(obj, '$type') && hasOwn(obj, '$value') && Object.keys(obj).length === 2,
+		matchObject: _isCustomType,
+		toJSONValue: (obj) => ({ $type: obj.typeName(), $value: obj.toJSONValue() }),
+		fromJSONValue: (obj) => customTypes.get(obj.$type)(obj.$value),
 	},
 ];
 
-const _getTypes = (isOriginal = false) => {
-	return isOriginal ? customTypes : convertMapToObject(customTypes);
-};
+const toJSONValueHelper = (item: any) => builtinConverters.find((c) => c.matchObject(item))?.toJSONValue(item);
 
-const _getConverters = () => builtinConverters;
+const adjustTypesToJSONValue = (obj: any): any => {
+	if (obj === null) return null;
+	const changed = toJSONValueHelper(obj);
+	if (changed !== undefined) return changed;
+	if (!isObject(obj)) return obj;
 
-const toJSONValueHelper = (item: any) => {
-	for (let i = 0; i < builtinConverters.length; i++) {
-		const converter = builtinConverters[i];
-
-		if (converter.matchObject(item)) {
-			return converter.toJSONValue(item);
-		}
+	for (const [key, value] of Object.entries(obj)) {
+		if (!isObject(value) && value !== undefined && !isInfOrNaN(value)) continue;
+		const subChanged = toJSONValueHelper(value);
+		if (subChanged) obj[key] = subChanged;
+		else adjustTypesToJSONValue(value);
 	}
-
-	return undefined;
-};
-
-const adjustTypesToJSONValue = (obj: unknown): any => {
-	if (obj === null) {
-		return null;
-	}
-
-	const maybeChanged = toJSONValueHelper(obj);
-
-	if (maybeChanged !== undefined) {
-		return maybeChanged;
-	}
-
-	if (!isObject(obj)) {
-		return obj;
-	}
-
-	keysOf(obj).forEach((key) => {
-		const value = obj[key];
-
-		if (!isObject(value) && value !== undefined && !isInfOrNaN(value)) {
-			return;
-		}
-
-		const changed = toJSONValueHelper(value);
-
-		if (changed) {
-			obj[key] = changed;
-
-			return;
-		}
-
-		adjustTypesToJSONValue(value);
-	});
-
 	return obj;
 };
 
+function toJSONValue(item: any): any {
+	const changed = toJSONValueHelper(item);
+	if (changed !== undefined) return changed;
+
+	let newItem = item;
+	if (isObject(item)) {
+		newItem = EJSON.clone(item);
+		adjustTypesToJSONValue(newItem);
+	}
+	return newItem;
+}
+
 const fromJSONValueHelper = (value: any) => {
 	if (isObject(value) && value !== null) {
-		const keys = keysOf(value);
-
-		if (keys.length <= 2 && keys.every((k) => typeof k === 'string' && k.substr(0, 1) === '$')) {
-			for (let i = 0; i < builtinConverters.length; i++) {
-				const converter = builtinConverters[i];
-
-				if (converter.matchJSONValue(value)) {
-					return converter.fromJSONValue(value);
-				}
-			}
+		const keys = Object.keys(value);
+		if (keys.length <= 2 && keys.every((k) => k.startsWith('$'))) {
+			const converter = builtinConverters.find((c) => c.matchJSONValue(value));
+			if (converter) return converter.fromJSONValue(value);
 		}
 	}
-
 	return value;
 };
 
 const adjustTypesFromJSONValue = (obj: any): any => {
-	if (obj === null) {
-		return null;
-	}
+	if (obj === null) return null;
+	const changed = fromJSONValueHelper(obj);
+	if (changed !== obj) return changed;
+	if (!isObject(obj)) return obj;
 
-	const maybeChanged = fromJSONValueHelper(obj);
-
-	if (maybeChanged !== obj) {
-		return maybeChanged;
-	}
-
-	if (!isObject(obj)) {
-		return obj;
-	}
-
-	keysOf(obj).forEach((key) => {
-		const value = obj[key];
-
+	for (const [key, value] of Object.entries(obj)) {
 		if (isObject(value)) {
-			const changed = fromJSONValueHelper(value);
-
-			if (value !== changed) {
-				obj[key] = changed;
-
-				return;
-			}
-
-			adjustTypesFromJSONValue(value);
+			const subChanged = fromJSONValueHelper(value);
+			if (value !== subChanged) obj[key] = subChanged;
+			else adjustTypesFromJSONValue(value);
 		}
-	});
-
+	}
 	return obj;
 };
 
-const stringify = handleError((item: any, options?: EJSONOptions): string => {
-	let serialized: string;
-	const json = toJSONValue(item);
-
-	if (options && (options.canonical || options.indent)) {
-		serialized = canonicalStringify(json, options);
-	} else {
-		serialized = JSON.stringify(json);
+function fromJSONValue(item: any): any {
+	let changed = fromJSONValueHelper(item);
+	if (changed === item && isObject(item)) {
+		changed = EJSON.clone(item);
+		adjustTypesFromJSONValue(changed);
 	}
+	return changed;
+}
 
-	return serialized;
+const stringify = handleError((item: any, options?: EJSONOptions): string => {
+	const json = toJSONValue(item);
+	return options && (options.canonical || options.indent) ? canonicalStringify(json, options) : JSON.stringify(json);
 });
 
 const parse = (item: string) => {
-	if (typeof item !== 'string') {
-		throw new Error('EJSON.parse argument should be a string');
-	}
-
+	if (typeof item !== 'string') throw new Error('EJSON.parse argument should be a string');
 	return fromJSONValue(JSON.parse(item));
 };
 
-const isBinary = (obj: unknown): obj is Uint8Array => {
-	return obj instanceof Uint8Array;
-};
-
 const equals = (a: any, b: any, options?: { keyOrderSensitive?: boolean }): boolean => {
-	let i: number;
-	const keyOrderSensitive = !!options?.keyOrderSensitive;
+	if (a === b || (Number.isNaN(a) && Number.isNaN(b))) return true;
+	if (!isObject(a) || !isObject(b)) return false;
 
-	if (a === b) {
-		return true;
-	}
+	if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+	if (isBinary(a) && isBinary(b)) return a.length === b.length && a.every((val, i) => val === b[i]);
 
-	if (Number.isNaN(a) && Number.isNaN(b)) {
-		return true;
-	}
-
-	if (!a || !b) {
-		return false;
-	}
-
-	if (!isObject(a) || !isObject(b)) {
-		return false;
-	}
-
-	if (a instanceof Date && b instanceof Date) {
-		return a.valueOf() === b.valueOf();
-	}
-
-	if (isBinary(a) && isBinary(b)) {
-		if ((a as any).length !== (b as any).length) {
-			return false;
-		}
-
-		for (i = 0; i < (a as any).length; i++) {
-			if ((a as any)[i] !== (b as any)[i]) {
-				return false;
-			}
-		}
-
-		return true;
-	}
-
-	if (isFunction((a as any).equals)) {
-		return (a as any).equals(b, options);
-	}
-
-	if (isFunction((b as any).equals)) {
-		return (b as any).equals(a, options);
-	}
+	if (isFunction((a as any).equals)) return (a as any).equals(b, options);
+	if (isFunction((b as any).equals)) return (b as any).equals(a, options);
 
 	const aIsArray = Array.isArray(a);
 	const bIsArray = Array.isArray(b);
-
-	if (aIsArray !== bIsArray) {
-		return false;
-	}
-
+	if (aIsArray !== bIsArray) return false;
 	if (aIsArray && bIsArray) {
-		if (a.length !== b.length) {
-			return false;
-		}
-
-		for (i = 0; i < a.length; i++) {
-			if (!equals(a[i], b[i], options)) {
-				return false;
-			}
-		}
-
-		return true;
+		return a.length === b.length && a.every((val, i) => equals(val, b[i], options));
 	}
 
 	if (_isCustomType(a) || _isCustomType(b)) {
-		if (!_isCustomType(a) || !_isCustomType(b)) {
-			return false;
-		}
-		return equals(toJSONValue(a), toJSONValue(b));
+		return _isCustomType(a) && _isCustomType(b) && equals(toJSONValue(a), toJSONValue(b));
 	}
 
-	let ret;
-	const aKeys = keysOf(a);
-	const bKeys = keysOf(b);
+	const aKeys = Object.keys(a);
+	const bKeys = Object.keys(b);
+	if (aKeys.length !== bKeys.length) return false;
 
-	if (keyOrderSensitive) {
-		i = 0;
-
-		ret = aKeys.every((key) => {
-			if (i >= bKeys.length) {
-				return false;
-			}
-
-			if (key !== bKeys[i]) {
-				return false;
-			}
-
-			if (!equals((a as any)[key], (b as any)[bKeys[i]], options)) {
-				return false;
-			}
-
-			i++;
-
-			return true;
-		});
-	} else {
-		i = 0;
-
-		ret = aKeys.every((key) => {
-			if (!hasOwn(b, key)) {
-				return false;
-			}
-
-			if (!equals((a as any)[key], (b as any)[key], options)) {
-				return false;
-			}
-
-			i++;
-
-			return true;
-		});
+	if (options?.keyOrderSensitive) {
+		return aKeys.every((key, i) => key === bKeys[i] && equals((a as any)[key], (b as any)[bKeys[i]], options));
 	}
-
-	return ret && i === bKeys.length;
+	return aKeys.every((key) => hasOwn(b, key) && equals((a as any)[key], (b as any)[key], options));
 };
 
 const clone = (v: any): any => {
-	let ret: any;
+	if (!isObject(v)) return v;
+	if (v instanceof Date) return new Date(v.getTime());
+	if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+	if (isBinary(v)) return new Uint8Array(v);
+	if (Array.isArray(v)) return v.map(clone);
+	if (hasOwn(v, 'callee')) return Array.from(v as any).map(clone);
+	if (isFunction(v.clone)) return v.clone();
+	if (_isCustomType(v)) return fromJSONValue(clone(toJSONValue(v)));
 
-	if (!isObject(v)) {
-		return v;
-	}
-
-	if (v === null) {
-		return null;
-	}
-
-	if (v instanceof Date) {
-		return new Date(v.getTime());
-	}
-
-	if (v instanceof RegExp) {
-		return v;
-	}
-
-	if (isBinary(v)) {
-		ret = (Base64 as any).newBinary((v as any).length);
-
-		for (let i = 0; i < (v as any).length; i++) {
-			ret[i] = (v as any)[i];
-		}
-
-		return ret;
-	}
-
-	if (Array.isArray(v)) {
-		return v.map(clone);
-	}
-
-	if (isArguments(v)) {
-		return Array.from(v as any).map(clone);
-	}
-
-	if (isFunction(v.clone)) {
-		return v.clone();
-	}
-
-	if (_isCustomType(v)) {
-		return fromJSONValue(clone(toJSONValue(v)));
-	}
-
-	ret = {};
-
-	keysOf(v).forEach((key) => {
-		ret[key] = clone(v[key]);
-	});
-
-	return ret;
+	return Object.fromEntries(Object.entries(v).map(([key, val]) => [key, clone(val)]));
 };
 
 export const EJSON = {
 	addType: (name: string, factory: (jsonValue: any) => any) => {
-		if (customTypes.has(name)) {
-			throw new Error(`Type ${name} already present`);
-		}
-
+		if (customTypes.has(name)) throw new Error(`Type ${name} already present`);
 		customTypes.set(name, factory);
 	},
-	_getTypes,
-	_getConverters,
+	_getTypes: (isOriginal = false) => (isOriginal ? customTypes : Object.fromEntries(customTypes)),
+	_getConverters: () => builtinConverters,
 	_isCustomType,
 	_adjustTypesToJSONValue: adjustTypesToJSONValue,
 	_adjustTypesFromJSONValue: adjustTypesFromJSONValue,
@@ -694,5 +320,5 @@ export const EJSON = {
 	isBinary,
 	equals,
 	clone,
-	newBinary: Base64.newBinary,
+	newBinary: (len: number) => new Uint8Array(len),
 };
